@@ -23,6 +23,10 @@ dependencies:
   printing: ^5.13.1
   android_intent_plus: ^5.0.0
 
+dependency_overrides:
+  # image 4.11.x calls ZLibDecoder.decodeLazy, missing in archive 4.0.9 -> build fails
+  image: 4.5.4
+
 flutter:
   uses-material-design: true
   assets:
