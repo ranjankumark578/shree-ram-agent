@@ -4,7 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart' hide CompressFormat;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -18,7 +18,7 @@ class ScanResult {
 /// Fully offline: ML Kit Devanagari model (bundled in the APK) reads the photo, then the
 /// tamsuk parser (assets/citizen.js, run in a hidden WebView) turns the words into form fields.
 class CitizenScanner {
-  static final _reader = TextRecognizer(script: TextRecognitionScript.devanagari);
+  static final _reader = TextRecognizer(script: TextRecognitionScript.devanagiri);
 
   /// Tries each rotation and keeps the one with the most confident Devanagari letters.
   static Future<List<Map<String, Object>>> _words(String src) async {
