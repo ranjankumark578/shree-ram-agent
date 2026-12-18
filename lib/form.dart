@@ -8,6 +8,7 @@ import 'package:signature/signature.dart';
 
 import 'compress.dart';
 import 'member.dart';
+import 'scan.dart';
 
 class MemberFormScreen extends StatefulWidget {
   final Member? member;
@@ -25,6 +26,7 @@ class _MemberFormScreenState extends State<MemberFormScreen> with SingleTickerPr
   };
   final _picker = ImagePicker();
   bool _busy = false;
+  final _auto = <String>{}, _unsure = <String>{}; // filled by scan / doubtful
 
   @override
   void dispose() {
@@ -72,10 +74,16 @@ class _MemberFormScreenState extends State<MemberFormScreen> with SingleTickerPr
           labelText: f.label,
           helperText: f.type == T.select ? 'Portal dropdown: type the option text (blank = portal default)' : null,
           border: const OutlineInputBorder(),
+          filled: _auto.contains(f.key),
+          fillColor: _unsure.contains(f.key) ? Colors.orange.shade100 : Colors.yellow.shade100,
         ),
+        onChanged: (_) {
+          if (_auto.remove(f.key) | _unsure.remove(f.key)) setState(() {});
+        },
       ));
 
   Widget _dd(F f) => _pad(DropdownButtonFormField<String>(
+        key: ValueKey('${f.key}${_c[f.key]!.text}'),
         value: f.opts.contains(_c[f.key]!.text) ? _c[f.key]!.text : null,
         items: [for (final o in f.opts) DropdownMenuItem(value: o, child: Text(o))],
         onChanged: (v) => _c[f.key]!.text = v ?? '',
@@ -162,6 +170,52 @@ class _MemberFormScreenState extends State<MemberFormScreen> with SingleTickerPr
     ctl.dispose();
   }
 
+  // ---------- offline citizenship scan ----------
+  Future<ImageSource?> _src(String title) => showDialog<ImageSource>(
+        context: context,
+        builder: (_) => SimpleDialog(title: Text(title), children: [
+          SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, ImageSource.camera), child: const Text('Camera')),
+          SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, ImageSource.gallery), child: const Text('Gallery')),
+        ]),
+      );
+
+  Future<void> _scan() async {
+    final fs = await _src('Citizenship FRONT');
+    if (fs == null) return;
+    final front = await _picker.pickImage(source: fs);
+    if (front == null || !mounted) return;
+    final bs = await _src('Citizenship BACK (close to skip)');
+    final back = bs == null ? null : await _picker.pickImage(source: bs);
+    if (!mounted) return;
+    setState(() => _busy = true);
+    try {
+      final r = await CitizenScanner.read([front.path, if (back != null) back.path]);
+      await _process('citizenship', front.path); // front also becomes the portal's citizenship photo
+      var n = 0;
+      r.fields.forEach((k, v) {
+        final c = _c[k];
+        if (c == null) return;
+        // overwrite blanks, defaults and earlier scan values; never typed-in values
+        if (c.text.isEmpty || _auto.contains(k) || c.text == Member.defaults[k]) {
+          c.text = v;
+          _auto.add(k);
+          r.unsure.contains(k) ? _unsure.add(k) : _unsure.remove(k);
+          n++;
+        }
+      });
+      setState(() {});
+      _snack(n == 0
+          ? 'Nothing could be read - retake the photo'
+          : '$n fields filled. Yellow = check against the card, orange = doubtful.');
+    } catch (e) {
+      _snack('Scan failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Widget _slot(String k) {
     final path = _m.img[k];
     final file = path == null ? null : File(path);
@@ -236,7 +290,14 @@ class _MemberFormScreenState extends State<MemberFormScreen> with SingleTickerPr
       ),
       body: Stack(children: [
         TabBarView(controller: _tabs, children: [
-          _page(_tabFields('basic')),
+          _page([
+            FilledButton.icon(
+                onPressed: _busy ? null : _scan,
+                icon: const Icon(Icons.document_scanner),
+                label: const Text('Scan citizenship (offline)')),
+            const SizedBox(height: 12),
+            ..._tabFields('basic'),
+          ]),
           _page([
             OutlinedButton.icon(
                 onPressed: _copyPermanent,
