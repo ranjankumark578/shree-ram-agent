@@ -190,6 +190,39 @@ class _MemberDocScreenState extends State<MemberDocScreen> {
     return w;
   }
 
+  /// "For office use" box (mirrors the printed account-opening form), left blank to be filled by hand.
+  Widget _officeUse() {
+    Widget line(String l) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Text(l, style: const TextStyle(fontSize: 11.5)),
+            const SizedBox(width: 6),
+            Expanded(child: Container(height: 1, color: Colors.black54)),
+          ]),
+        );
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(border: Border.all(color: Colors.black87, width: 1.2)),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Center(
+            child: Text('कार्यालय प्रयोजनको लागि  /  For office use',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold))),
+        const SizedBox(height: 2),
+        Row(children: [
+          Expanded(child: line('नाम / Name:')),
+          const SizedBox(width: 18),
+          Expanded(child: line('बजार कोड / Market code:')),
+        ]),
+        Row(children: [
+          Expanded(child: line('दस्तखत / Signature:')),
+          const SizedBox(width: 18),
+          Expanded(child: line('प्रमाणित गर्ने / Verified by:')),
+        ]),
+      ]),
+    );
+  }
+
   /// Page 1: member + nominee details, both photos and the signature. Shrinks to fit if a record is very long.
   Widget _detailsPage() {
     final pan = (_m.f['panNo'] ?? '').trim();
@@ -222,6 +255,11 @@ class _MemberDocScreenState extends State<MemberDocScreen> {
             ]),
             const SizedBox(height: 4),
             ..._sections(),
+            // member signature sits right under the member details, above the nominee
+            const SizedBox(height: 12),
+            const Text('Member Signature', style: TextStyle(fontSize: 11, color: Colors.black54)),
+            const SizedBox(height: 3),
+            _img('signature', w: 220, h: 70),
             if (_nomineeRows.isNotEmpty || _has('nominee')) ...[
               _bar('Nominee Details'),
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -235,12 +273,8 @@ class _MemberDocScreenState extends State<MemberDocScreen> {
                 ],
               ]),
             ],
-            if (_has('signature')) ...[
-              const SizedBox(height: 12),
-              const Text('Member Signature', style: TextStyle(fontSize: 11, color: Colors.black54)),
-              const SizedBox(height: 3),
-              _img('signature', w: 220, h: 70),
-            ],
+            const SizedBox(height: 16),
+            _officeUse(),
           ]),
         ),
       ),
