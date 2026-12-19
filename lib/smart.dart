@@ -1,0 +1,145 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import 'scan.dart';
+import 'zoom.dart' show parseZoom;
+
+/// Optional online reader: sends the card photos to Google Gemini (your own API key) and gets every detail
+/// back as exact text. Far more accurate than the on-device reader; the offline reader is the fallback.
+class SmartScan {
+  static const defaultModel = 'gemini-2.5-flash';
+
+  /// Optional key baked in at build time (GitHub secret GEMINI_KEY) - used when no key was typed into the app.
+  static const _built = String.fromEnvironment('GEMINI_KEY');
+
+  /// Settings used for scanning: the typed key, else the built-in one.
+  static Future<Map<String, String>> effective() async {
+    final c = await settings();
+    return {'key': (c['key'] ?? '').isNotEmpty ? c['key']! : _built, 'model': c['model'] ?? defaultModel};
+  }
+
+  static Future<File> _cfg() async => File(p.join((await getApplicationDocumentsDirectory()).path, 'smart.json'));
+
+  static Future<Map<String, String>> settings() async {
+    try {
+      final f = await _cfg();
+      if (f.existsSync()) return Map<String, String>.from(jsonDecode(await f.readAsString()) as Map);
+    } catch (_) {}
+    return {'key': '', 'model': defaultModel};
+  }
+
+  static Future<void> save(String key, String model) async =>
+      (await _cfg()).writeAsString(jsonEncode({'key': key.trim(), 'model': model.trim().isEmpty ? defaultModel : model.trim()}));
+
+  static const _prompt = '''You are reading a Nepali citizenship certificate (नागरिकता प्रमाणपत्र). The photo(s) show its FRONT (Nepali) and/or BACK (English). Read ONLY what is actually printed. Never guess, never invent, never reuse values from a different field. If a field is blank, shows XXX, is covered by a stamp/signature or cannot be read, return "" for it and add its key to "doubtful" if some of it was visible.
+Return ONE JSON object with exactly these string keys:
+citizenshipNo: certificate number as printed, English digits, keep dashes or slashes (e.g. 33-01-72-03104)
+nameNp: full name in Devanagari exactly as printed after "नाम थर"
+firstName, middleName, lastName: the English "Full Name" from the back (Title Case); if only Nepali is visible, transliterate nameNp
+gender: MALE, FEMALE or OTHER
+dobBs: date of birth in B.S. from "जन्म मिति" (साल/महिना/गते) as yyyy/MM/dd, English digits, zero padded
+dobAd: date of birth A.D. from the back as yyyy-MM-dd (convert month names like JUL to 07)
+fatherNp, motherNp, spouseNp: names in Devanagari exactly as printed after बाबुको/आमाको/पति-पत्नीको नाम थर
+father, mother, spouse: the same names transliterated to English (Title Case)
+permDistrict: permanent address district in English (स्थायी बासस्थान, not the birth place)
+permMuni: permanent address municipality/rural municipality in English
+permMuniNp: the same in Devanagari without the न.पा./गा.पा. label
+permWard: permanent address ward number, English digits
+permWardNp: the same ward number in Devanagari digits
+permState: Nepal province of the permanent district, one of Koshi, Madhesh, Bagmati, Gandaki, Lumbini, Karnali, Sudurpashchim
+issueDistrict: district of the issuing office (header "जिल्ला प्रशासन कार्यालय, ..."), English
+issueDate: issue date in B.S. from "जारी मिति" (back) as yyyy/MM/dd, English digits
+doubtful: array of the key names above that you are not fully sure about
+Output only the JSON.''';
+
+  static String _en(String s) => s.replaceAllMapped(RegExp('[०-९]'), (m) => '${'०१२३४५६७८९'.indexOf(m[0]!)}');
+  static String _np(String s) => s.replaceAllMapped(RegExp('[0-9]'), (m) => '०१२३४५६७८९'[int.parse(m[0]!)]);
+
+  static String _s(dynamic v) {
+    final t = '${v ?? ''}'.trim();
+    return RegExp(r'^[xX\s\-.]*$').hasMatch(t) ? '' : t;
+  }
+
+  static Future<ScanResult> read(List<String> paths, Map<String, String> cfg) async {
+    final parts = <Map<String, dynamic>>[
+      {'text': _prompt},
+    ];
+    for (final s in paths) {
+      final b = await FlutterImageCompress.compressWithFile(s, quality: 88, minWidth: 1800, minHeight: 1800);
+      if (b == null) continue;
+      parts.add({'inline_data': {'mime_type': 'image/jpeg', 'data': base64Encode(b)}});
+    }
+    final model = (cfg['model'] ?? '').isEmpty ? defaultModel : cfg['model']!;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final key = cfg['key']!;
+      // keys starting "AQ." are Vertex AI express keys; "AIza..." keys are Google AI Studio keys
+      final uri = key.startsWith('AQ.')
+          ? Uri.https('aiplatform.googleapis.com', '/v1/publishers/google/models/$model:generateContent', {'key': key})
+          : Uri.https('generativelanguage.googleapis.com', '/v1beta/models/$model:generateContent', {'key': key});
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'contents': [
+          {'role': 'user', 'parts': parts}
+        ],
+        'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'},
+      }));
+      final res = await req.close().timeout(const Duration(seconds: 90));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode != 200) {
+        String msg = body;
+        try {
+          msg = (jsonDecode(body)['error']['message'] ?? body).toString();
+        } catch (_) {}
+        throw Exception('Gemini ${res.statusCode}: $msg');
+      }
+      final cand = (jsonDecode(body)['candidates'] as List).first['content']['parts'] as List;
+      var text = cand.map((x) => x['text'] ?? '').join();
+      text = text.replaceAll(RegExp(r'^```(?:json)?|```$', multiLine: true), '').trim();
+      return _clean(jsonDecode(text) as Map<String, dynamic>, text);
+    } finally {
+      client.close();
+    }
+  }
+
+  static ScanResult _clean(Map<String, dynamic> j, String raw) {
+    final f = <String, String>{};
+    final unsure = <String>{for (final k in (j['doubtful'] as List? ?? const [])) '$k'};
+    final notes = <String>[];
+    void put(String k, String v) {
+      if (v.isNotEmpty) f[k] = v;
+    }
+
+    for (final k in ['nameNp', 'firstName', 'middleName', 'lastName', 'fatherNp', 'motherNp', 'spouseNp', 'father', 'mother',
+      'spouse', 'permDistrict', 'permMuni', 'permMuniNp', 'permState', 'issueDistrict']) {
+      put(k, _s(j[k]));
+    }
+    put('citizenshipNo', _en(_s(j['citizenshipNo'])).replaceAll(RegExp(r'[^0-9/\-]'), ''));
+    final ward = _en(_s(j['permWard'])).replaceAll(RegExp(r'[^0-9]'), '');
+    put('permWard', ward);
+    put('permWardNp', _s(j['permWardNp']).isNotEmpty ? _s(j['permWardNp']) : (ward.isEmpty ? '' : _np(ward)));
+    final g = _s(j['gender']).toUpperCase();
+    put('gender', g.contains('FEMALE') ? 'FEMALE' : g.contains('MALE') ? 'MALE' : g.contains('OTHER') ? 'OTHER' : '');
+    put('dobBs', parseZoom('date', _s(j['dobBs']), '') ?? '');
+    put('issueDate', parseZoom('date', _s(j['issueDate']), '') ?? '');
+    final ad = RegExp(r'(\d{4})\D+(\d{1,2})\D+(\d{1,2})').firstMatch(_en(_s(j['dobAd'])));
+    if (ad != null) put('dobAd', '${ad[1]}-${ad[2]!.padLeft(2, '0')}-${ad[3]!.padLeft(2, '0')}');
+    // cross-check B.S. year against the A.D. date of birth
+    if (ad != null && f['dobBs'] != null) {
+      final y = int.parse(ad[1]!), m = int.parse(ad[2]!), d = int.parse(ad[3]!);
+      final exp = y + ((m > 4 || (m == 4 && d >= 14)) ? 57 : 56);
+      if ((int.parse(f['dobBs']!.split('/').first) - exp).abs() > 1) {
+        unsure.add('dobBs');
+        notes.add('B.S. and A.D. dates of birth do not match - check both');
+      }
+    }
+    unsure.removeWhere((k) => !f.containsKey(k));
+    final lines = ['--- Gemini reading ---', ...const JsonEncoder.withIndent('  ').convert(j).split('\n')];
+    return ScanResult(f, unsure, lines, notes);
+  }
+}
