@@ -1,0 +1,7 @@
+# never commit keys
+lib/secrets_local.dart
+*.jks
+key.properties
+.env
+build/
+.dart_tool/
