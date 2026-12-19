@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,13 +13,29 @@ import 'zoom.dart' show parseZoom;
 /// Optional online reader: sends the card photos to Google Gemini (your own API key) and gets every detail
 /// back as exact text. Far more accurate than the on-device reader; the offline reader is the fallback.
 class SmartScan {
+  /// Change ONLY this line when Google retires the model (error 404 "no longer available").
   static const defaultModel = 'gemini-3.5-flash-lite';
 
-  /// Tried in order if the chosen model is retired / unavailable (HTTP 404).
-  static const fallbackModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash-lite'];
+  /// Tried in order if the chosen model answers 404 (retired / unknown).
+  static const fallbackModels = [defaultModel, 'gemini-3.5-flash'];
 
-  /// Models Google has retired for new users: a saved setting with one of these is replaced by the default.
-  static const _retired = {'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'};
+  /// Models Google has retired: a saved setting that still holds one is replaced by [defaultModel].
+  static const _retired = {'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash'};
+
+  static const _host = 'generativelanguage.googleapis.com';
+
+  /// Removes spaces / line breaks and stray quotes or brackets that come along when a key is pasted.
+  static String cleanKey(String raw) {
+    var k = raw.replaceAll(RegExp(r'\s+'), '');
+    k = k.replaceAll(RegExp('^[\\[({<"\'`]+'), '').replaceAll(RegExp('[\\])}>"\'`,;]+\$'), '');
+    return k;
+  }
+
+  static String _model(String? m) {
+    var t = (m ?? '').trim();
+    if (t.startsWith('models/')) t = t.substring(7);
+    return t.isEmpty || _retired.contains(t) ? defaultModel : t;
+  }
 
   /// Optional key baked in at build time (GitHub secret GEMINI_KEY) - used when no key was typed into the app.
   static const _fromBuild = String.fromEnvironment('GEMINI_KEY');
@@ -27,7 +44,7 @@ class SmartScan {
   /// Settings used for scanning: the typed key, else the built-in one.
   static Future<Map<String, String>> effective() async {
     final c = await settings();
-    return {'key': (c['key'] ?? '').isNotEmpty ? c['key']! : _built, 'model': c['model'] ?? defaultModel};
+    return {'key': (c['key'] ?? '').isNotEmpty ? c['key']! : cleanKey(_built), 'model': _model(c['model'])};
   }
 
   static Future<File> _cfg() async => File(p.join((await getApplicationDocumentsDirectory()).path, 'smart.json'));
@@ -37,7 +54,8 @@ class SmartScan {
       final f = await _cfg();
       if (f.existsSync()) {
         final m = Map<String, String>.from(jsonDecode(await f.readAsString()) as Map);
-        if ((m['model'] ?? '').isEmpty || _retired.contains(m['model'])) m['model'] = defaultModel;
+        m['model'] = _model(m['model']);
+        m['key'] = cleanKey(m['key'] ?? '');
         return m;
       }
     } catch (_) {}
@@ -45,9 +63,9 @@ class SmartScan {
   }
 
   static Future<void> save(String key, String model) async =>
-      (await _cfg()).writeAsString(jsonEncode({'key': key.trim(), 'model': model.trim().isEmpty ? defaultModel : model.trim()}));
+      (await _cfg()).writeAsString(jsonEncode({'key': cleanKey(key), 'model': _model(model)}));
 
-  static const _prompt = '''You are reading a Nepali citizenship certificate (नागरिकता प्रमाणपत्र). The photo(s) show its FRONT (Nepali) and/or BACK (English). Read ONLY what is actually printed. Never guess, never invent, never reuse values from a different field. If a field is blank, shows XXX, is covered by a stamp/signature or cannot be read, return "" for it and add its key to "doubtful" if some of it was visible.
+  static const _prompt = '''You are reading a Nepali citizenship certificate (नागरिकता प्रमाणपत्र). The photo(s) show its FRONT (Nepali) and/or BACK (English). Read ONLY what is actually printed. Never guess, never invent, never reuse values from a different field. If any part of a value is covered, stamped over, blurred or shown as X/XXX, return \"\" for the WHOLE field (never a partial or completed value) and add its key to "doubtful". If a field is blank, shows XXX, is covered by a stamp/signature or cannot be read, return "" for it and add its key to "doubtful" if some of it was visible.
 Return ONE JSON object with exactly these string keys:
 citizenshipNo: certificate number as printed, English digits, keep dashes or slashes (e.g. 33-01-72-03104)
 nameNp: full name in Devanagari exactly as printed after "नाम थर"
@@ -85,9 +103,16 @@ Output only the JSON.''';
       if (b == null) continue;
       parts.add({'inline_data': {'mime_type': 'image/jpeg', 'data': base64Encode(b)}});
     }
-    var text = await _call(cfg, parts);
-    text = text.replaceAll(RegExp(r'^```(?:json)?|```$', multiLine: true), '').trim();
-    return _clean(jsonDecode(text) as Map<String, dynamic>, text);
+    final text = await _call(cfg, parts);
+    final a = text.indexOf('{'), b = text.lastIndexOf('}');
+    if (a < 0 || b <= a) throw Exception('Gemini answered, but not with the card data (try again or retake the photo)');
+    try {
+      final j = jsonDecode(text.substring(a, b + 1));
+      if (j is! Map<String, dynamic>) throw const FormatException('not an object');
+      return _clean(j, text);
+    } on FormatException {
+      throw Exception('Gemini answer was not valid JSON (try again or retake the photo)');
+    }
   }
 
   /// Quick check of key + model from the settings dialog: returns "OK ..." or the error.
@@ -102,61 +127,80 @@ Output only the JSON.''';
     }
   }
 
-  /// One Gemini request. Keys starting "AQ." are Vertex AI express keys, "AIza..." are AI Studio keys;
-  /// the likelier endpoint is tried first, the other one if that is refused.
+  /// One Gemini request: the chosen model first, then [fallbackModels] if Google says the model is gone (404).
   static Future<String> _call(Map<String, String> cfg, List<Map<String, dynamic>> parts, {bool json = true}) async {
-    final key = (cfg['key'] ?? '').trim();
+    final key = cleanKey(cfg['key'] ?? '');
     if (key.isEmpty) throw Exception('No API key');
-    final first = (cfg['model'] ?? '').trim().isEmpty ? defaultModel : cfg['model']!.trim();
-    final models = <String>[first, ...fallbackModels.where((m) => m != first)];
-    String? lastGone;
-    for (final m in models) {
+    final first = _model(cfg['model']);
+    String? gone;
+    for (final m in <String>[first, ...fallbackModels.where((x) => x != first)]) {
       try {
         return await _callModel(key, m, parts, json: json);
       } on _ModelGone catch (e) {
-        lastGone = e.message; // model retired / not found - try the next one
+        gone = e.message;
       }
     }
-    throw Exception('Gemini refused the key or model: $lastGone');
+    throw Exception('No Gemini model is available for this key ($gone). Set a current model name in the key dialog.');
   }
 
   static Future<String> _callModel(String key, String model, List<Map<String, dynamic>> parts, {bool json = true}) async {
-    final vertex = Uri.https('aiplatform.googleapis.com', '/v1/publishers/google/models/$model:generateContent', {'key': key});
-    final studio = Uri.https('generativelanguage.googleapis.com', '/v1beta/models/$model:generateContent', {'key': key});
-    final order = key.startsWith('AQ.') ? [vertex, studio] : [studio, vertex];
-    final errors = <String>[];
-    for (final uri in order) {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-      try {
-        final req = await client.postUrl(uri);
-        req.headers.contentType = ContentType.json;
-        req.write(jsonEncode({
-          'contents': [
-            {'role': 'user', 'parts': parts}
-          ],
-          'generationConfig': {'temperature': 0, if (json) 'responseMimeType': 'application/json'},
-        }));
-        final res = await req.close().timeout(const Duration(seconds: 90));
-        final body = await res.transform(utf8.decoder).join();
-        if (res.statusCode == 200) {
-          final cand = (jsonDecode(body)['candidates'] as List).first['content']['parts'] as List;
-          return cand.map((x) => x['text'] ?? '').join();
-        }
-        var msg = body;
-        try {
-          msg = (jsonDecode(body)['error']['message'] ?? body).toString();
-        } catch (_) {}
-        errors.add('${uri.host} ${res.statusCode}: ${msg.length > 160 ? msg.substring(0, 160) : msg}');
-        if (res.statusCode == 429) break; // quota - the other endpoint will not help
-      } on SocketException catch (e) {
-        throw Exception('No internet (${e.message})');
-      } finally {
-        client.close();
-      }
+    final uri = Uri.https(_host, '/v1beta/models/$model:generateContent');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.headers.set('x-goog-api-key', key);
+      req.write(jsonEncode({
+        'contents': [
+          {'role': 'user', 'parts': parts}
+        ],
+        'generationConfig': {'temperature': 0, if (json) 'responseMimeType': 'application/json'},
+      }));
+      final res = await req.close().timeout(const Duration(seconds: 90));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode == 200) return _answer(body);
+      throw _httpError(res.statusCode, body, model);
+    } on SocketException catch (e) {
+      throw Exception('No internet (${e.message})');
+    } on TimeoutException {
+      throw Exception('Gemini took too long - check the connection and try again');
+    } finally {
+      client.close();
     }
-    final all404 = errors.isNotEmpty && errors.every((e) => e.contains(' 404:') || e.contains(' 403:'));
-    if (all404 && errors.any((e) => e.contains(' 404:'))) throw _ModelGone('$model -> ${errors.join(' | ')}');
-    throw Exception('Gemini refused the key: ${errors.join(' | ')}');
+  }
+
+  static Object _httpError(int code, String body, String model) {
+    var msg = body;
+    try {
+      msg = (jsonDecode(body)['error']['message'] ?? body).toString();
+    } catch (_) {}
+    if (msg.length > 200) msg = msg.substring(0, 200);
+    if (code == 404) return _ModelGone('$model: $msg');
+    if (code == 400 && msg.contains('API key')) {
+      return Exception('API key not valid - copy it again from aistudio.google.com/app/apikey (no spaces)');
+    }
+    if (code == 400) return Exception('Gemini rejected the request (400): $msg');
+    if (code == 401 || code == 403) {
+      return Exception('Key not allowed ($code): $msg - the key must be enabled for the Generative Language API '
+          '(create a new key at aistudio.google.com/app/apikey)');
+    }
+    if (code == 429) return Exception('Gemini quota used up (429) - wait a minute, or use another key');
+    if (code >= 500) return Exception('Google server busy ($code) - try again in a moment');
+    return Exception('Gemini error $code: $msg');
+  }
+
+  /// Text of the answer; clear errors for blocked / empty answers. "Thought" parts are skipped.
+  static String _answer(String body) {
+    final j = jsonDecode(body);
+    final cands = j['candidates'] as List?;
+    if (cands == null || cands.isEmpty) {
+      final why = j['promptFeedback']?['blockReason'];
+      throw Exception(why != null ? 'Gemini blocked the photo ($why) - retake it' : 'Gemini returned no answer - try again');
+    }
+    final parts = (cands.first['content']?['parts'] as List?) ?? const [];
+    final text = parts.where((x) => x['thought'] != true).map((x) => x['text'] ?? '').join();
+    if (text.trim().isEmpty) throw Exception('Gemini returned an empty answer (${cands.first['finishReason'] ?? 'unknown'}) - try again');
+    return text;
   }
 
   static ScanResult _clean(Map<String, dynamic> j, String raw) {
@@ -167,6 +211,18 @@ Output only the JSON.''';
       if (v.isNotEmpty) f[k] = v;
     }
 
+    // A value with X / ### / ? in it is a covered or stamped field: drop it whole, never keep a partial number or name.
+    final covered = RegExp(r'[xX*#_]{2,}|\?');
+    final hidden = <String>[];
+    for (final k in j.keys.toList()) {
+      if (k == 'doubtful') continue;
+      final t = '${j[k] ?? ''}'.trim();
+      if (t.isNotEmpty && covered.hasMatch(t) && !RegExp(r'^[xX\s\-.]*$').hasMatch(t)) {
+        hidden.add(k);
+        j[k] = '';
+      }
+    }
+    if (hidden.isNotEmpty) notes.add('Covered / unreadable on the card, fill manually: ${hidden.join(', ')}');
     for (final k in ['nameNp', 'firstName', 'middleName', 'lastName', 'fatherNp', 'motherNp', 'spouseNp', 'father', 'mother',
       'spouse', 'permDistrict', 'permMuni', 'permMuniNp', 'permState', 'issueDistrict']) {
       put(k, _s(j[k]));
@@ -194,6 +250,13 @@ Output only the JSON.''';
     final lines = ['--- Gemini reading ---', ...const JsonEncoder.withIndent('  ').convert(j).split('\n')];
     return ScanResult(f, unsure, lines, notes);
   }
+}
+
+class _ModelGone implements Exception {
+  final String message;
+  _ModelGone(this.message);
+  @override
+  String toString() => message;
 }
 
 class _ModelGone implements Exception {
