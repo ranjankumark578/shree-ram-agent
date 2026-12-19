@@ -29,6 +29,7 @@ flutter:
   assets:
     - assets/portal.js
     - assets/citizen.js
+    - assets/logo.png
 
 # image 4.11 + archive 4.0.9 do not compile together (decodeLazy removed); pin a matching pair
 dependency_overrides:
